@@ -2,12 +2,13 @@
 import functools
 import http.server
 import json
+import os
 import pathlib
 import signal
 import threading
 import urllib.request
 
-PUBLIC = pathlib.Path('/mnt/netboot-state/public')
+PUBLIC = pathlib.Path(os.environ.get('NETBOOT_PUBLIC_DIR', '/mnt/netboot-state/public'))
 config = json.loads((PUBLIC / 'network.json').read_text())
 HOST = '127.0.0.1'
 PORT = int(config['http_port'])
@@ -27,8 +28,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 handler = functools.partial(Handler, directory=str(PUBLIC))
 server = http.server.ThreadingHTTPServer((HOST, PORT), handler)
 stop = threading.Event()
+received_signal = None
 
 def shutdown(signum, frame):
+    global received_signal
+    received_signal = signum
     stop.set()
 
 signal.signal(signal.SIGINT, shutdown)
@@ -45,3 +49,6 @@ finally:
     server.shutdown()
     server.server_close()
     worker.join()
+
+if received_signal is not None:
+    raise SystemExit(128 + received_signal)

@@ -403,6 +403,55 @@ test_help_has_start_here() {
   assert "start here block" grep -q "START HERE" <<<"$out"
 }
 
+test_backend_signal_shutdown_is_not_success() {
+  command -v python3 >/dev/null 2>&1 || skip "python3 missing"
+  python3 - "$HERE/../backend.py" <<'PY'
+import json
+import os
+import pathlib
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+script = pathlib.Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory() as tmp:
+    public = pathlib.Path(tmp) / "public"
+    public.mkdir()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    (public / "network.json").write_text(json.dumps({"http_port": port}))
+    env = dict(os.environ, NETBOOT_PUBLIC_DIR=str(public))
+    proc = subprocess.Popen([sys.executable, str(script)], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        url = "http://127.0.0.1:%d/health" % port
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise AssertionError("backend exited before becoming healthy")
+            try:
+                with urllib.request.urlopen(url, timeout=0.5) as response:
+                    assert json.load(response) == {"status": "ok"}
+                break
+            except (urllib.error.URLError, TimeoutError):
+                time.sleep(0.05)
+        else:
+            raise AssertionError("backend did not become healthy")
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=5) == 128 + signal.SIGTERM
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+PY
+}
+
 # ---- regression: Android's df has no -m (seen on a real phone) ----
 test_free_mb_works_with_android_df() {
   src; mkdir -p "$T/bin"
@@ -876,6 +925,65 @@ test_proot_build_flow_refuses_private_keys_and_non_ca() {
   ( proot_build_flow <<<"$T/leaf.crt" ) >"$T/b2.out" 2>&1; rc=$?
   assert "a non-CA certificate is refused (30)" test $rc -eq 30
   assert "nothing built" test ! -s "$TFTP/ipxe.efi"
+}
+
+test_http_boot_stages_verified_windows_efi_and_boot_script() {
+  src; mkroot
+  DISTRO=windows TARGET_ARCH=x86_64 BOOT_LOADER=ipxe VERIFIED_BOOT=1
+  printf 'efi-loader' > "$TFTP/ipxe.efi"
+  printf '#!ipxe\n' > "$TFTP/boot.ipxe"
+  printf 'signature' > "$TFTP/boot.ipxe.sig"
+  prepare_http_boot_files
+  assert "EFI loader staged for HTTP" test "$(cat "$HTTP/ipxe.efi")" = efi-loader
+  assert "boot script staged for HTTP" test "$(cat "$HTTP/boot.ipxe")" = '#!ipxe'
+  assert "signature staged for HTTP" test "$(cat "$HTTP/boot.ipxe.sig")" = signature
+  rm -f "$TFTP/boot.ipxe.sig"
+  ( prepare_http_boot_files ) >"$T/http.out" 2>&1; rc=$?
+  assert "missing signature fails closed" test $rc -ne 0
+}
+
+test_windows_http_boot_files_are_manifested() {
+  src; mkroot
+  DISTRO=windows TARGET_ARCH=x86_64 BOOT_LOADER=ipxe VERIFIED_BOOT=1
+  FAMILY=wimboot KERNEL_REL=wimboot INITRD_REL=win/sources/boot.wim
+  ROOTFS_REL=win/boot/bcd SHA_REL=win/boot/boot.sdi UCODE_RELS=""
+  files=$(manifest_files)
+  assert "EFI loader is covered by integrity manifest" grep -qx 'http/ipxe.efi' <<<"$files"
+  assert "HTTP boot script is covered by integrity manifest" grep -qx 'http/boot.ipxe' <<<"$files"
+  assert "HTTP boot signature is covered by integrity manifest" grep -qx 'http/boot.ipxe.sig' <<<"$files"
+}
+
+test_embedded_http_boot_chain_uses_http_not_tftp_for_second_stage() {
+  src
+  write_embed_script "$T/embedded.ipxe" 192.0.2.10
+  assert "second stage fetched over configured HTTP port" grep -q 'imgfetch --name stage2 \${base}/boot.ipxe' "$T/embedded.ipxe"
+  assert "embedded URL contains configured port" grep -q 'set base http://\${srv}:8000' "$T/embedded.ipxe"
+  assert "second stage is not fetched over TFTP" bash -c '! grep -q "imgfetch --name stage2 tftp://" "$1"' _ "$T/embedded.ipxe"
+  assert "server fallback is included" grep -q 'set srv 192.0.2.10' "$T/embedded.ipxe"
+  assert "generator source was not embedded as text" bash -c '! grep -Eq "cat >>|^EOF$" "$1"' _ "$T/embedded.ipxe"
+}
+
+test_stock_termux_windows_selects_rootless_http_only() {
+  src
+  IS_ANDROID=1 IS_TERMUX=1 DISTRO=windows TARGET_ARCH=x86_64 DHCP_MODE=proxy
+  root_access_available() { return 1; }
+  serve_http_only() { printf 'http-only\n'; }
+  serve() { printf 'pxe\n'; }
+  assert "stock Android Windows uses HTTP-only path" test "$(start_prepared_server | tail -n1)" = http-only
+  DHCP_MODE=direct
+  assert "rootless mode is not selected for direct DHCP" test "$(start_prepared_server | tail -n1)" = pxe
+  DHCP_MODE=proxy
+  root_access_available() { return 0; }
+  assert "rooted Android keeps full PXE path" test "$(start_prepared_server | tail -n1)" = pxe
+}
+
+test_http_boot_refuses_unsigned_second_stage() {
+  src
+  IS_PROOT=0 DISTRO=windows TARGET_ARCH=x86_64 BOOT_LOADER=ipxe
+  VERIFIED_BOOT=0 DHCP_MODE=proxy
+  ( serve_http_only ) >"$T/http-unsigned.out" 2>&1; rc=$?
+  assert "unsigned HTTP Boot is rejected" test "$rc" -ne 0
+  assert "failure explains signed second stage requirement" grep -q 'requires VERIFIED_BOOT=1' "$T/http-unsigned.out"
 }
 
 test_importing_your_own_loader_replaces_the_github_approval() {

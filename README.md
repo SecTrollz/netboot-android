@@ -11,7 +11,7 @@ The computer that runs this script is the **server**. The PC you want to start i
 This is not a Windows or macOS program. The server must be:
 
 - A Linux computer with administrator access; or
-- An Android device running Termux with root access and the needed USB/network features.
+- An Android device running Termux. Root is required for classic DHCP/TFTP PXE; stock, non-rooted Android can only use the Windows HTTP Boot option described below.
 
 The PC is the target. Its built-in startup software must support starting from the network (PXE) or from USB. A script cannot add boot features that the PC or phone does not have.
 
@@ -57,13 +57,15 @@ For network boot, connect the server and PC to the same private network. A wired
 
 A **terminal** is a window where you type commands. On Linux, open the Terminal app. On Android, open Termux. On the GitHub page you trust, choose **Code → Download ZIP**, save and unzip the folder on the server. Then open a terminal in the folder that contains `netboot-android.sh`. Many file managers have an **Open in Terminal** choice when you right-click a folder. The exact words vary.
 
-If the file did not keep its run permission, set it once:
+In Termux, `./run.sh` is a shortcut to the same guided application; it does not create a fake localhost-only server or bypass Android's network permissions.
+
+If a script did not keep its run permission, set it once:
 
 ```sh
-chmod +x netboot-android.sh
+chmod +x run.sh netboot-android.sh
 ```
 
-This lets the script file run as a program. Run it as your normal user. Do not add `sudo` to every command; the script asks for administrator permission when a step needs it. Administrator permission is called **root** on Linux and Android. On Android, the phone must already be rooted.
+This lets the script file run as a program. Run it as your normal user. Do not add `sudo` to every command; the script asks for administrator permission when a step needs it. Administrator permission is called **root** on Linux and Android. Full DHCP/TFTP PXE on Android requires a rooted phone and Termux root access; stock Android can use only the Windows HTTP Boot route below when the PC/router supports it.
 
 ### 2. Choose how to get Windows media, if that is your target
 
@@ -120,6 +122,22 @@ The guide offers these network choices:
 - **Direct:** connect the server to the PC with an Ethernet cable. The script becomes the only address server on that link. Use this only on a direct or isolated connection, never on a shared network that already has another address server.
 - **USB:** use Android USB RNDIS networking. This is Android-only, pauses the phone's current USB function (including ADB), and works only when the phone's kernel and the PC's firmware support it.
 
+On rooted Android or Linux, these modes run the full DHCP/TFTP PXE service. On stock Android 16, Termux cannot bind or manage the privileged DHCP/TFTP services, and PRoot does not bypass that Android restriction. For a Windows x86-64 UEFI PC, there is a rootless HTTP Boot alternative if (and only if) the router or PC firmware can be configured to boot an EFI program from an HTTP URL:
+
+1. Prepare and verify Windows media as described above, and install Termux packages with `./netboot-android.sh deps`.
+2. Create the local signing identity and refresh pins: `./netboot-android.sh attest-init` and `./netboot-android.sh pins refresh`.
+3. Find the phone's Wi-Fi LAN address (for example, in Android Wi-Fi details). Most phones are ARM64 while Windows PCs are x86-64, so build iPXE through the on-phone cross-compiler with that fixed address:
+
+   ```sh
+   FALLBACK_SERVER=192.168.1.50 ./netboot-android.sh --distro windows --arch x86_64 --mode proxy --ipxe ipxe-phone
+   ```
+
+   Replace `192.168.1.50` with the phone's current LAN address. The first build installs an isolated Debian cross-compiler under Termux; it does not run the PXE server. Rebuild if the address or HTTP port changes.
+4. Run `./netboot-android.sh --distro windows --mode proxy --ipxe extract`, then `./netboot-android.sh --distro windows --mode proxy --ipxe configure`.
+5. Start only the unprivileged HTTP server with `./netboot-android.sh --distro windows --mode proxy --ipxe serve-http`. It prints the EFI URL, normally `http://PHONE-IP:8000/ipxe.efi`. Configure the router's HTTP Boot URI or enter the URL in UEFI firmware that supports HTTP Boot.
+
+This fallback does not provide DHCP, TFTP, or PXE discovery and cannot make a router/firmware support HTTP Boot. Wi-Fi client isolation, Android background process limits, or battery optimization can interrupt service; keep Termux in the foreground and exempt it from battery optimization during boot. For a full Windows network boot without HTTP Boot support, use rooted Android or a Linux host. The custom iPXE EFI loader is not Microsoft-signed; firmware Secure Boot may reject it, so disable Secure Boot only if you accept that reduced protection. The initial EFI download is plain HTTP; the embedded iPXE trust key authenticates later boot files, not that first download. Use only a private LAN you trust. Windows Setup can start, but installation still needs an installation source.
+
 The script saves your choices. At the end, it leaves the server stopped unless you answer **yes** to the start question. Press **Ctrl+C** in the server terminal when you are done. The easy screen also requires you to press **b** to start; pressing Enter there does nothing.
 
 ### 5. Start the PC from the network
@@ -170,11 +188,12 @@ Do not confuse `usb-boot` with `--mode usb`. `usb-boot` presents a USB drive. `-
 ## Security and changes the script makes
 
 - **`deps` installs packages** from the server's configured software sources. The guided setup offers this step. It does not silently install Windows on the server.
-- **`serve` starts network services** for DHCP/PXE, TFTP, and HTTP. These services are not encrypted or password-protected. Other devices on the same network may be able to download the listed boot files and ISO. Use a private network you trust, and never forward these ports to the public internet.
+- **`serve` starts network services** for DHCP/PXE, TFTP, and HTTP; use it only on Linux or rooted Android. **`serve-http`** exposes only the verified Windows boot files over HTTP and does not provide DHCP/TFTP. These services are not encrypted or password-protected. Other devices on the same network may be able to download the listed boot files and ISO. Use a private network you trust, and never forward these ports to the public internet.
 - **USB modes change the phone's USB settings temporarily.** The script records recovery steps and tries to restore the previous settings when it stops. If recovery is needed, run `./netboot-android.sh heal`.
 - **`clean` removes generated boot files and settings** after stopping the server. It keeps the ISOs, keys, and pins. Do not run it unless you want to remove the prepared files.
 - The default verified boot mode signs boot files with a key created on the server. For Windows, Microsoft-page hashes help verify the ISO's publisher-listed bytes; the ISO is not itself digitally signed by this script.
 - Self-signing the script can detect later edits to that same file. It cannot prove that the first copy you downloaded was safe. Compare the script's fingerprint with a copy you trust on another device.
+- Local signatures and file manifests are tamper-evident only while their private keys and the Termux account remain protected. They cannot stop the Android device owner, a rooted process, or a compromised OS from changing the runner or its keys. Keep an independently recorded script fingerprint and do not treat a local self-signature as an external trust anchor.
 - An imported iPXE program is still code that will run on the target PC. The script checks for its embedded certificate, but that check alone does not prove who built the program or what it does. Only import a build you trust.
 
 For normal use, leave security settings at their defaults. Do not set `ALLOW_UNPINNED=1`, `ALLOW_UNVERIFIED=1`, `VERIFIED_BOOT=0`, `IPXE_ALLOW_UNATTESTED=1`, or `ACCEPT_SCRIPT_CHANGE=1` unless you understand the protection you are turning off. Windows remains blocked unless the ISO matches Microsoft's published SHA-256 or you explicitly supply a hash from another trusted source.

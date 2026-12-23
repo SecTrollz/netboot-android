@@ -2173,7 +2173,20 @@ verify_upstream() {
 # =============================================================================
 write_embed_script() {
   local out=$1 fb=$2
-  cat > "$out" <<'EOF'
+  local octet
+  local -a octets=()
+  [[ $HTTP_PORT =~ ^[0-9]{1,5}$ ]] && (( 10#$HTTP_PORT >= 1 && 10#$HTTP_PORT <= 65535 )) \
+    || die "$E_USAGE" "HTTP_PORT must be an integer from 1 through 65535 before building iPXE."
+  if [[ -n $fb ]]; then
+    [[ $fb =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+      || die "$E_USAGE" "FALLBACK_SERVER must be a plain IPv4 address."
+    IFS=. read -r -a octets <<<"$fb"
+    for octet in "${octets[@]}"; do
+      (( 10#$octet <= 255 )) || die "$E_USAGE" "FALLBACK_SERVER contains an invalid IPv4 octet."
+    done
+  fi
+  {
+    cat <<'EOF'
 #!ipxe
 echo netboot-android: verified boot chain
 set tries:int32 0
@@ -2189,19 +2202,23 @@ set srv ${proxydhcp/next-server}
 isset ${srv} || set srv ${next-server}
 iseq ${srv} 0.0.0.0 && clear srv || echo
 EOF
-  if [[ -n $fb ]]; then
-    printf 'isset ${srv} || set srv %s\n' "$fb" >> "$out"
-  fi
-  cat >> "$out" <<'EOF'
+    if [[ -n $fb ]]; then
+      printf 'isset ${srv} || set srv %s\n' "$fb"
+    fi
+    cat <<'EOF'
 isset ${srv} || goto fail
 echo Boot server: ${srv}
-imgfetch --name stage2 tftp://${srv}/boot.ipxe || goto fail
-imgverify stage2 tftp://${srv}/boot.ipxe.sig || goto fail
+EOF
+    printf 'set base http://${srv}:%s\n' "$HTTP_PORT"
+    cat <<'EOF'
+imgfetch --name stage2 ${base}/boot.ipxe || goto fail
+imgverify stage2 ${base}/boot.ipxe.sig || goto fail
 imgexec stage2 || goto fail
 :fail
 echo Verified boot FAILED. Refusing to run anything unsigned.
 shell
 EOF
+  } > "$out"
 }
 
 # Self-validation: the CA's SHA-256 fingerprint should appear inside the EFI binary
@@ -2365,6 +2382,7 @@ build_ipxe() {
     echo "verified_boot=$VERIFIED_BOOT"
     [[ $VERIFIED_BOOT == 1 ]] && echo "ca_sha256=$(ca_fpr_hex "$ca")"
     echo "fallback_server=${fb:-none}"
+    echo "http_port=$HTTP_PORT"
     local f
     for f in $(ipxe_files_for_arch); do echo "file=$f sha256=$(sha256_of "$TFTP/$f")"; done
   } > "$IPXE_BUILT"
@@ -3817,6 +3835,7 @@ configure() {
   # dnsmasq appends ".0" to pxe-service basenames that have no extension
   [[ -s $TFTP/undionly.kpxe ]] && cp -f "$TFTP/undionly.kpxe" "$TFTP/undionly.0"
   prepare_tftp_serve
+  prepare_http_boot_files
 
   local mode_label=$MODE
   [[ $DHCP_MODE == usb ]] && mode_label="USB RNDIS direct"
@@ -3919,6 +3938,18 @@ prepare_tftp_serve() {
   mv -- "$stage" "$TFTP_SERVE"
 }
 
+prepare_http_boot_files() {
+  [[ $DISTRO == windows || $DISTRO == win11 ]] || return 0
+  [[ $BOOT_LOADER == ipxe && $TARGET_ARCH == x86_64 ]] || return 0
+  [[ -s $TFTP/ipxe.efi && -s $TFTP/boot.ipxe ]] || die "$E_INTEGRITY" "Windows HTTP Boot requires the verified iPXE EFI loader and boot script."
+  cp -f -- "$TFTP/ipxe.efi" "$HTTP/ipxe.efi"
+  cp -f -- "$TFTP/boot.ipxe" "$HTTP/boot.ipxe"
+  if [[ $VERIFIED_BOOT == 1 ]]; then
+    [[ -s $TFTP/boot.ipxe.sig ]] || die "$E_INTEGRITY" "Signed iPXE boot script signature is missing."
+    cp -f -- "$TFTP/boot.ipxe.sig" "$HTTP/boot.ipxe.sig"
+  fi
+}
+
 # =============================================================================
 # Integrity manifest
 # =============================================================================
@@ -3942,6 +3973,11 @@ manifest_files() {
   [[ -n $ROOTFS_REL ]] && echo "http/$ROOTFS_REL"
   [[ -n $SHA_REL ]] && echo "http/$SHA_REL"
   [[ $FAMILY == wimboot ]] && echo "http/iso/windows.iso"
+  if [[ ( $DISTRO == windows || $DISTRO == win11 ) && $BOOT_LOADER == ipxe && $TARGET_ARCH == x86_64 ]]; then
+    echo "http/ipxe.efi"
+    echo "http/boot.ipxe"
+    [[ $VERIFIED_BOOT == 1 ]] && echo "http/boot.ipxe.sig"
+  fi
   for u in $UCODE_RELS; do echo "http/$u"; done
   if [[ $VERIFIED_BOOT == 1 ]]; then
     echo "http/$KERNEL_REL.sig"
@@ -4388,8 +4424,13 @@ restore() {
 # =============================================================================
 require_ready() {
   [[ -n $DNSMASQ && -x $DNSMASQ ]] || die "dnsmasq not found. Run: $0 deps"
+  [[ -f $DNSMASQ_CONF ]] || die "Not configured. Run: $0 --distro $DISTRO --arch $TARGET_ARCH configure"
+  require_http_ready
+}
+
+require_http_ready() {
   [[ -n $PYTHON ]] || die "python3 not found. Run: $0 deps"
-  [[ -f $DNSMASQ_CONF && -f $LIB/httpd.py ]] || die "Not configured. Run: $0 --distro $DISTRO --arch $TARGET_ARCH configure"
+  [[ -f $LIB/httpd.py ]] || die "HTTP server is not prepared. Run: $0 --distro $DISTRO --arch $TARGET_ARCH configure"
   load_layout
   if [[ $BOOT_LOADER == shim ]]; then
     shim_ready || die "$E_ENV" "Ubuntu's signed boot files are missing. Run: $0 shim-fetch"
@@ -5013,6 +5054,94 @@ serve() {
   serve_epilogue
 }
 
+http_only_cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  set +e
+  if [[ -n ${SERVE_HTTP_PID:-} ]]; then
+    kill "$SERVE_HTTP_PID" 2>/dev/null
+    wait "$SERVE_HTTP_PID" 2>/dev/null
+  fi
+  (( IS_TERMUX )) && termux-wake-unlock 2>/dev/null || true
+  note_serve "${HTTP_ONLY_STATUS:-failed} (HTTP-only)"
+  release_lock
+  exit "$rc"
+}
+
+serve_http_only() {
+  (( ! IS_PROOT )) || die "$E_ENV" "Start HTTP-only serving from Termux or Linux, not from proot."
+  [[ $DISTRO == windows || $DISTRO == win11 ]] && [[ $TARGET_ARCH == x86_64 ]] \
+    || die "$E_USAGE" "HTTP Boot mode currently supports Windows Setup on x86_64 UEFI PCs only."
+  [[ $BOOT_LOADER == ipxe ]] || die "$E_USAGE" "HTTP Boot mode requires the iPXE loader (BOOT_LOADER=ipxe)."
+  [[ $VERIFIED_BOOT == 1 ]] || die "$E_USAGE" "HTTP Boot requires VERIFIED_BOOT=1 so iPXE can authenticate the second stage and boot files."
+  [[ $DHCP_MODE == proxy || $DHCP_MODE == auto ]] \
+    || die "$E_USAGE" "HTTP-only mode does not provide DHCP. Use --mode proxy on the existing LAN."
+  [[ $HTTP_PORT =~ ^[0-9]{1,5}$ ]] && (( 10#$HTTP_PORT >= 1 && 10#$HTTP_PORT <= 65535 )) \
+    || die "$E_USAGE" "HTTP_PORT must be an integer from 1 through 65535."
+
+  trap http_only_cleanup EXIT
+  local HTTP_ONLY_STATUS=failed
+  trap 'HTTP_ONLY_STATUS=stopped; exit 129' HUP
+  trap 'HTTP_ONLY_STATUS=stopped; exit 130' INT
+  trap 'HTTP_ONLY_STATUS=stopped; exit 143' TERM
+  note_serve "starting (Windows HTTP-only; mode=proxy)"
+  resolve_network
+  [[ $MODE == proxy ]] || die "$E_USAGE" "HTTP-only mode requires an existing LAN DHCP server; it never starts DHCP or TFTP."
+  require_http_ready
+  [[ -s $HTTP/ipxe.efi && -s $HTTP/boot.ipxe ]] \
+    || die "$E_INTEGRITY" "HTTP Boot files are missing. Re-run configure with the Windows ISO and iPXE loader ready."
+  [[ $VERIFIED_BOOT != 1 || -s $HTTP/boot.ipxe.sig ]] \
+    || die "$E_INTEGRITY" "Signed HTTP Boot script is missing."
+  [[ -s $IPXE_BUILT ]] && grep -Fqx "fallback_server=$PHONE_IP" "$IPXE_BUILT" \
+    || die "$E_INTEGRITY" "The iPXE loader is not built with this server address. Rebuild with FALLBACK_SERVER=$PHONE_IP $0 build-ipxe."
+  grep -Fqx "http_port=$HTTP_PORT" "$IPXE_BUILT" \
+    || die "$E_INTEGRITY" "The iPXE loader was built for a different HTTP port. Rebuild it with HTTP_PORT=$HTTP_PORT."
+  grep -q "$PHONE_IP:$HTTP_PORT" "$TFTP/boot.ipxe" \
+    || die "$E_INTEGRITY" "The boot script has a stale server address. Re-run configure on this LAN."
+  verify_manifest
+  if port_in_use tcp "$HTTP_PORT"; then
+    die "$E_BUSY" "TCP $HTTP_PORT is in use. Set HTTP_PORT=... and re-run configure."
+  fi
+
+  if (( IS_TERMUX )); then
+    termux-wake-lock 2>/dev/null || warn "Install Termux:API and allow it to keep this device awake, or keep Termux foregrounded."
+  fi
+  start_http || die "$E_ENV" "HTTP server failed to start. See $HTTP_LOG.err"
+  HTTP_ONLY_STATUS=running
+  note_serve "started (Windows HTTP-only on $IFACE $PHONE_IP:$HTTP_PORT)"
+  echo
+  box \
+    "WINDOWS HTTP BOOT SERVER: RUNNING" \
+    "" \
+    "Server URL     : http://$PHONE_IP:$HTTP_PORT" \
+    "UEFI boot URI  : http://$PHONE_IP:$HTTP_PORT/ipxe.efi" \
+    "Network        : existing LAN DHCP; no DHCP/TFTP started" \
+    "Integrity      : verified manifest and signed iPXE boot script" \
+    "" \
+    "Configure the router or UEFI firmware to fetch the URI above." \
+    "Only use this on a private LAN; served boot files are unauthenticated."
+  echo
+  local unhealthy=0
+  while kill -0 "$SERVE_HTTP_PID" 2>/dev/null; do
+    if http_health; then
+      unhealthy=0
+    else
+      unhealthy=$((unhealthy + 1))
+      if (( unhealthy >= 3 )); then
+        HTTP_ONLY_STATUS=failed
+        kill "$SERVE_HTTP_PID" 2>/dev/null || true
+        wait "$SERVE_HTTP_PID" 2>/dev/null || true
+        die "$E_ENV" "HTTP health check failed three times; stopping instead of reporting a working boot service."
+      fi
+    fi
+    sleep 2
+  done
+  local rc=0
+  wait "$SERVE_HTTP_PID" || rc=$?
+  HTTP_ONLY_STATUS=failed
+  die "$E_ENV" "HTTP server stopped unexpectedly (exit $rc); boot service is not running."
+}
+
 # ---- server processes, supervised by watchdog() ------------------------------------
 start_http() {
   local iso_pin=""
@@ -5209,13 +5338,15 @@ selinux_ctl() {
 # Diagnostics
 # =============================================================================
 check() {
-  local fails=0 t avail_mb cidr link_state
+  local fails=0 t avail_mb cidr link_state http_only=0
+  rootless_windows_http_available && http_only=1
 
   info "Pre-flight checks: $DISTRO / $TARGET_ARCH on $(uname -m) ($( ((IS_TERMUX)) && echo Termux || echo Linux ))"
 
-  if [[ $(id -u) -eq 0 ]] || { (( IS_ANDROID )) && [[ "$(su -c 'id -u' 2>/dev/null || true)" == "0" ]]; } \
-     || { (( ! IS_ANDROID )) && sudo -n true 2>/dev/null; }; then
+  if root_access_available || { (( ! IS_ANDROID )) && sudo -n true 2>/dev/null; }; then
     ok "Root available"
+  elif (( http_only )); then
+    warn "Root unavailable: classic DHCP/TFTP PXE is unavailable; Windows HTTP Boot can run without root."
   else
     if (( IS_ANDROID )); then
       err "No root. Grant Termux root in Magisk or KernelSU."; fails=$((fails+1))
@@ -5224,7 +5355,9 @@ check() {
     fi
   fi
 
-  if [[ -n $DNSMASQ && -x $DNSMASQ ]]; then ok "dnsmasq: $DNSMASQ"; else err "dnsmasq missing (run: $0 deps)"; fails=$((fails+1)); fi
+  if [[ -n $DNSMASQ && -x $DNSMASQ ]]; then ok "dnsmasq: $DNSMASQ"
+  elif (( http_only )); then warn "dnsmasq missing: HTTP Boot does not use DHCP or TFTP."
+  else err "dnsmasq missing (run: $0 deps)"; fails=$((fails+1)); fi
   if [[ -n $PYTHON ]]; then ok "python: $PYTHON"; else err "python3 missing (run: $0 deps)"; fails=$((fails+1)); fi
 
   for t in bsdtar curl ip awk gpg openssl sha256sum sha512sum; do
@@ -5234,9 +5367,11 @@ check() {
     if command -v "$t" >/dev/null 2>&1; then ok "Build tool present: $t"; else warn "Build tool missing: $t (needed for build-ipxe)"; fi
   done
 
-  if port_in_use udp 67; then warn "UDP 67 (DHCP) in use"; else ok "UDP 67 free"; fi
-  if port_in_use udp 69; then warn "UDP 69 (TFTP) in use"; else ok "UDP 69 free"; fi
-  if port_in_use udp 4011; then warn "UDP 4011 (PXE) in use"; else ok "UDP 4011 free"; fi
+  if (( ! http_only )); then
+    if port_in_use udp 67; then warn "UDP 67 (DHCP) in use"; else ok "UDP 67 free"; fi
+    if port_in_use udp 69; then warn "UDP 69 (TFTP) in use"; else ok "UDP 69 free"; fi
+    if port_in_use udp 4011; then warn "UDP 4011 (PXE) in use"; else ok "UDP 4011 free"; fi
+  fi
   if port_in_use tcp "$HTTP_PORT"; then warn "TCP $HTTP_PORT in use"; else ok "TCP $HTTP_PORT free"; fi
 
   mkdir -p "$ROOT"
@@ -5596,7 +5731,7 @@ go_cmd() {
     fi
   done
   (( hard == 0 )) || die "$E_ENV" "Not ready to serve. Run '$0 status' for the full picture."
-  serve
+  start_prepared_server
 }
 
 # =============================================================================
@@ -5731,7 +5866,7 @@ EOF
   say "  1. Install the free app Termux:Widget (same place you got Termux)."
   say "  2. Long-press your home screen > Widgets > Termux:Widget > add it."
   say "  3. Tap 'Boot-a-PC' in that widget. That is it."
-  hint "Needs root already granted to Termux. It never starts by itself; you tap it."
+  hint "Classic PXE needs root. Stock Termux can use Windows HTTP Boot only with router/UEFI support."
 }
 
 # Picks the one screen that makes sense for the current state.
@@ -5742,12 +5877,38 @@ run_all() {
   once g_done_attest attest_init
   once g_done_sign self_sign
   once g_done_pins pins_refresh
-  once g_done_ipxe build_ipxe
+  if (( IS_TERMUX )) && [[ $TARGET_ARCH == x86_64 && $(uname -m) == aarch64 ]]; then
+    once g_done_ipxe ipxe_phone
+  else
+    once g_done_ipxe build_ipxe
+  fi
   fetch
   once g_done_extract extract
   once g_done_configure configure
   once g_done_report attest_report
-  serve
+  start_prepared_server
+}
+
+root_access_available() {
+  [[ $(id -u) -eq 0 ]] && return 0
+  (( IS_ANDROID )) && command -v su >/dev/null 2>&1 \
+    && [[ $(su -c 'id -u' 2>/dev/null || true) == 0 ]]
+}
+
+rootless_windows_http_available() {
+  (( IS_ANDROID && IS_TERMUX )) \
+    && [[ $DISTRO == windows || $DISTRO == win11 ]] \
+    && [[ $TARGET_ARCH == x86_64 && ( $DHCP_MODE == proxy || $DHCP_MODE == auto ) ]] \
+    && ! root_access_available
+}
+
+start_prepared_server() {
+  if rootless_windows_http_available; then
+    info "No root is available. Starting verified Windows HTTP Boot only; DHCP/TFTP/PXE discovery are not provided."
+    serve_http_only
+  else
+    serve
+  fi
 }
 
 easy_home() {
@@ -5917,7 +6078,20 @@ g_done_pins() {   # every server we talk to already has a valid pin
   done
   return 0
 }
-g_done_ipxe()    { if [[ $BOOT_LOADER == shim ]]; then shim_ready; else [[ -s $TFTP/ipxe.efi ]]; fi; }
+g_done_ipxe() {
+  if [[ $BOOT_LOADER == shim ]]; then
+    shim_ready
+  elif rootless_windows_http_available; then
+    local ip
+    resolve_network >/dev/null 2>&1 || return 1
+    [[ -s $IPXE_BUILT ]] \
+      && grep -Fqx "fallback_server=$PHONE_IP" "$IPXE_BUILT" \
+      && grep -Fqx "http_port=$HTTP_PORT" "$IPXE_BUILT" \
+      && [[ -s $TFTP/ipxe.efi ]]
+  else
+    [[ -s $TFTP/ipxe.efi ]]
+  fi
+}
 g_done_fetch()   { iso_is_verified; }
 g_done_extract() {   # the layout record exists and the files it names are really there
   [[ -f $LAYOUT ]] || return 1
@@ -5950,6 +6124,18 @@ guided_ipxe() {
   if g_done_ipxe && [[ $GUIDE_REDO != 1 ]]; then
     GSTEP=$((GSTEP+1)); GUIDE_SKIPPED=$((GUIDE_SKIPPED+1))
     printf '%s[+]%s Step %d of %d: Boot loader %s(already in place, skipping)%s\n' "$C_GREEN" "$C_RESET" "$GSTEP" "$GTOTAL" "$C_DIM" "$C_RESET"
+    return 0
+  fi
+  if rootless_windows_http_available; then
+    host_cpu=$(uname -m); [[ $host_cpu == aarch64 ]] && host_cpu=arm64
+    gstep_head "Build the rootless HTTP Boot loader" \
+      "Stock Android cannot run DHCP/TFTP. This loader uses the phone's LAN address and HTTP port," \
+      "and the router or PC UEFI must support an HTTP Boot URL."
+    if [[ $host_cpu == "$TARGET_ARCH" ]]; then
+      ( build_ipxe ) && ok "iPXE built for rootless HTTP Boot" || warn "Build did not finish. Run it again from the menu."
+    else
+      ( ipxe_phone ) && ok "iPXE built for rootless HTTP Boot" || warn "Build did not finish. Run it again from the menu."
+    fi
     return 0
   fi
   gstep_head "Get the network-boot loader (iPXE)" \
@@ -6218,11 +6404,11 @@ guided() {
 
   (( GUIDE_SKIPPED == 0 )) || info "Skipped $GUIDE_SKIPPED step(s) that were already done. (--redo shows them again.)"
   gstep_head "Start the boot server" \
-    "Plug the PC into the same network (or cable) and set it to network (PXE)" \
-    "boot, then power it on. Press Ctrl+C here to stop the server."
+    "Connect the PC to the same private network and set its firmware to the supported network-boot method." \
+    "Press Ctrl+C here to stop the server."
   hint "No backup is taken unless you ask for one (./netboot-android.sh backup, or --backup)."
   if ask_yn "Start the server now?" n; then
-    run_step serve
+    run_step start_prepared_server
   else
     info "Nothing was started. Choose 'Start the PXE server' when you are ready."
   fi
@@ -6306,7 +6492,7 @@ interactive() {
     "GO: fix small problems, then start the server"
     "Status: is everything ready?"
     "Heal: find and fix problems"
-    "Start the PXE server"
+    "Start the network boot server"
     "Set up cloud backups (Google One / Terabox)"
     "Back up the working folder now"
     "Restore the working folder from a backup"
@@ -6340,7 +6526,7 @@ interactive() {
       "GO:"*)                       run_step go_cmd ;;
       "Status:"*)                   status || true ;;
       "Heal:"*)                     run_step heal ;;
-      "Start the PXE server")       run_step serve ;;
+      "Start the network boot server") run_step start_prepared_server ;;
       "Set up cloud backups"*)      offsite_wizard ;;
       "Back up the working"*)       run_step backup_create manual ;;
       "Restore the working"*)       backup_list; read -r -p "Archive to restore: " dir; run_step restore "$dir" ;;
@@ -6399,6 +6585,7 @@ FIRST RUN, IN ORDER
 
 COMMANDS
   go                    Heal, check, and serve your saved, verified choice
+  serve-http            Serve Windows over UEFI HTTP Boot without root, DHCP, or TFTP
   status                One-screen health report: what is ready, what needs attention
   heal                  Fix safe problems automatically (stale locks, leftovers, address change)
   doctor                Same report as status, with the exact fix command for each problem
@@ -6452,6 +6639,7 @@ COMMANDS
   restore ARCHIVE       Verify a backup, save the current state, then restore it
                         (add --dry-run to only list what would be replaced)
   serve                 Check file integrity, then start HTTP + dnsmasq (DHCP/TFTP) as root
+  serve-http            Rootless Windows UEFI HTTP Boot; router/firmware must supply the HTTP URI
                         Automatic backup is off by default; turn it on with backup-auto on
   logs                  Follow the HTTP access log
   selinux {status|permissive|enforcing}
@@ -6464,6 +6652,7 @@ COMMANDS
 OPTIONS
   --distro NAME   ubuntu (default), ubuntu24, debian, fedora, arch, systemrescue, parrot, windows (win11 alias)
   --arch ARCH     x86_64 (default) or arm64: the CPU of the PC that boots, not this device
+  --ipxe          Explicitly use the custom iPXE loader (required for Windows HTTP Boot)
   --iso PATH      Optional source ISO path; filename can be anything. Current Windows 11
                   files are matched against Microsoft's published language hashes.
   --sha256 HEX    Explicit Windows SHA-256 from a trusted independent source (64 hex).
@@ -6577,11 +6766,14 @@ BUILDING iPXE FOR A DIFFERENT CPU
     ./netboot-android.sh import-ipxe DIR
 
 HOST AND CLIENT COMPATIBILITY
-  The server requires Linux, or rooted Android/Termux with the required kernel
-  USB-gadget features. Windows PXE clients must be x86_64 and support network
-  boot; USB-RNDIS boot also depends on firmware and the Android kernel exposing
-  RNDIS. No script can add PXE or gadget support to firmware/kernel hardware
-  that does not provide it. Native Windows and macOS are not server hosts.
+  Full PXE with DHCP/TFTP requires Linux privileges or rooted Android/Termux.
+  Stock Android/Termux can serve Windows over HTTP without root only when the
+  router or UEFI firmware supports a configurable HTTP Boot URI; the script
+  does not and cannot replace DHCP/TFTP on stock Android. Windows clients must
+  be x86_64 UEFI. iPXE's signed second stage verifies boot files, but the
+  initial EFI loader is trusted by the router/firmware, not by this script.
+  No script can add network-boot support to firmware, router, or kernel
+  hardware that does not provide it. Native Windows and macOS are not hosts.
   The storage root is selected from writable host data directories; each
   distro/architecture gets its own ISO and state filenames. Windows ISO lookup
   can scan common download directories and adopts a file only when its full
@@ -6591,6 +6783,7 @@ EXAMPLES
   $0 --distro debian all                       Full verified setup for Debian live
   $0 pins refresh                              Re-validate pins against CT
   $0 --mode direct --iface eth0 serve          Cable from a USB Ethernet adapter to the PC
+  $0 --distro windows --mode proxy serve-http  Rootless HTTP Boot on a LAN with router UEFI HTTP Boot support
   $0 --mode usb --distro windows serve         Android RNDIS bridge; UEFI must support USB network boot
   $0 --distro parrot --arch arm64 fetch        Download and verify Parrot for an ARM64 PC
   $0 --distro windows --sha256 TRUSTED_64_HEX_DIGEST fetch
@@ -6612,6 +6805,7 @@ parse_args() {
       --no-backup) AUTO_BACKUP=0 ;;
       --redo)      GUIDE_REDO=1 ;;
       --backup)    AUTO_BACKUP=1 ;;
+      --ipxe)      BOOT_LOADER=ipxe; BOOT_LOADER_AUTO=0; CLI_SET+=" BOOT_LOADER" ;;
       --shim|--secure-boot) BOOT_LOADER=shim; BOOT_LOADER_AUTO=0; CLI_SET+=" BOOT_LOADER" ;;
       --iso)      [[ $# -ge 2 ]] || die "--iso requires a path"; ISO_FILE="$2"; shift ;;
       --iso=*)    ISO_FILE="${1#*=}" ;;
@@ -6644,11 +6838,11 @@ case "$COMMAND" in
   *) guard_root; log_rotate ;;
 esac
 case "$COMMAND" in
-  deps|attest-init|self-sign|pins|build-ipxe|ipxe-phone|shim-fetch|xbuild-setup|import-ipxe|proot-build|fetch|windows-download|extract|configure|attest|serve|usb-boot|usb-netboot|clean|backup|restore|terabox-install|all)
+  deps|attest-init|self-sign|pins|build-ipxe|ipxe-phone|shim-fetch|xbuild-setup|import-ipxe|proot-build|fetch|windows-download|extract|configure|attest|serve|serve-http|usb-boot|usb-netboot|clean|backup|restore|terabox-install|all)
     acquire_lock ;;
 esac
 case "$COMMAND" in
-  deps|attest-init|self-sign|pins|build-ipxe|ipxe-phone|shim-fetch|xbuild-setup|import-ipxe|proot-build|fetch|windows-download|extract|configure|attest|serve|usb-boot|usb-netboot|clean|backup|restore|terabox-install|all)
+  deps|attest-init|self-sign|pins|build-ipxe|ipxe-phone|shim-fetch|xbuild-setup|import-ipxe|proot-build|fetch|windows-download|extract|configure|attest|serve|serve-http|usb-boot|usb-netboot|clean|backup|restore|terabox-install|all)
     journal_replay || die "$E_ENV" "Earlier host changes remain unrecovered. Run '$0 heal' before continuing." ;;
 esac
 
@@ -6708,6 +6902,7 @@ case "$COMMAND" in
   terabox-install) terabox_install ;;
   restore)        restore "${POSITIONAL[0]:-}" ;;
   serve)          serve ;;
+  serve-http)     serve_http_only ;;
   logs)           logs ;;
   selinux)        selinux_ctl "${POSITIONAL[0]:-status}" ;;
   clean)          clean ;;
